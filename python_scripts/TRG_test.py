@@ -24,7 +24,6 @@ for i in range(10):
         print("*TRG result:", ask("*TRG"))
         print(f"TRIG WORKS at try {i+1}")
     except Exception as e:
-        lcr.IO.Clear()
         print(f"*TRG FAILED at try {i+1}", e)
 
 lcr.IO.Close()

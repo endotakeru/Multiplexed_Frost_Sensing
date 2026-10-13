@@ -15,19 +15,19 @@ def connect_lcr():
     visa_address = "USB0::0x2A8D::0x2F01::MY54412574::0::INSTR"
     print(f"Connecting to keysight meter: {visa_address}")
     lcr.IO = rm.Open(visa_address)
-    lcr.IO.Timeout = 5000                            # ms; LONG-aperture reads must not silently time out ***
+    lcr.IO.Timeout = 1500                            # ms; LONG-aperture reads must not silently time out ***
 
     time.sleep(0.5)
     lcr.WriteString("*CLS\n", True)
     time.sleep(0.2)
     lcr.WriteString(":FUNC:IMP CPD\n", True)
-    # lcr.WriteString(":CORR:LENG 1\n", True)          # 0,1,2, or 4 m (round to nearest)***
-    # lcr.WriteString(":CORR:OPEN:STAT 1\n", True)     # use the stored open correction***
-    # lcr.WriteString(":CORR:SHOR:STAT 1\n", True)     # use the stored short correction***
+    lcr.WriteString(":CORR:LENG 1\n", True)          # 0,1,2, or 4 m (round to nearest)***
+    lcr.WriteString(":CORR:OPEN:STAT 1\n", True)     # use the stored open correction***
+    lcr.WriteString(":CORR:SHOR:STAT 1\n", True)     # use the stored short correction***
     lcr.WriteString(":BIAS:STAT OFF\n", True)        # ***
     lcr.WriteString(":AMPL:ALC OFF\n", True)         # ***
-    lcr.WriteString(":FUNC:IMP:RANG:AUTO OFF\n", True) # ***
-    lcr.WriteString(":FUNC:IMP:RANG 100000\n", True)   # ***
+    # lcr.WriteString(":FUNC:IMP:RANG:AUTO OFF\n", True) # ***
+    # lcr.WriteString(":FUNC:IMP:RANG 100000\n", True)   # ***
     lcr.WriteString(":VOLT 1.5\n", True)             
     lcr.WriteString(":APER LONG,1\n", True)          
     lcr.WriteString(":DISP:ENAB OFF\n", True)        # ***
@@ -40,6 +40,7 @@ def connect_lcr():
 # LCR Settings per frequency
 def lcr_settings(lcr, freq_hz):
     lcr.WriteString(f":FREQ {freq_hz}\n", True)
+    lcr.WriteString(":INIT\n", True) # re-arm the trigger system ***
 
 # Read LCR
 def read_lcr_data(lcr):
@@ -78,6 +79,7 @@ def sample_stats(lcr, freq_hz, num_samples=3, delay=0.02):   # was 0.05 delay **
             cp_readings.append(cp)
             d_readings.append(d)
         except Exception as e:
+            lcr.IO.Clear() # clear the I/O buffer after an error ***
             last_error = e      # surfaced below instead of vanishing ***
     if not cp_readings:
         print(f" ⚠️  No valid readings at {freq_hz/1000:.1f} kHz "
@@ -344,6 +346,8 @@ def main():
         print("\n🧹 Disengaging hardware loops and closing master handles safely...")
         if lcr is not None and hasattr(lcr, "IO") and lcr.IO is not None:
             try:
+                lcr.WriteString(":TRIG:SOUR INT\n", True) # ***
+                lcr.WriteString(":DISP:ENAB ON\n", True) # *** 
                 lcr.WriteString("*CLS\n", True)
                 lcr.IO.Close()
                 print(" 🔒 Keysight Precision LCR session safely closed.")

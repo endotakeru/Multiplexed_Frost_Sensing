@@ -7,7 +7,6 @@ import comtypes.client as cc
 import comtypes.gen.VisaComLib as VisaComLib
 # import matplotlib.pyplot as plt
 import statistics as st
-import math as math
 
 # Connect LCR
 def connect_lcr():
@@ -16,12 +15,16 @@ def connect_lcr():
     visa_address = "USB0::0x2A8D::0x2F01::MY54412574::0::INSTR"
     print(f"Connecting to keysight meter: {visa_address}")
     lcr.IO = rm.Open(visa_address)
+    lcr.IO.Timeout = 5000                            # ms; a read must not silently time out ***
 
     time.sleep(0.5)
     lcr.WriteString("*CLS\n", True)
     time.sleep(0.2)
 
     #One time lcr settings set up:
+    #lcr.WriteString(":CORR:LENG 1\n", True)
+    #lcr.WriteString(":CORR:OPEN:STAT 1\n", True)
+    #lcr.WriteString(":CORR:SHOR:STAT 1\n", True)
     lcr.WriteString(":FUNC:IMP CPD\n", True)
     lcr.WriteString(":INIT:CONT ON\n", True)
     lcr.WriteString(":VOLT 1.5\n", True)
@@ -40,35 +43,49 @@ def read_lcr_data(lcr):
     result = lcr.ReadString().strip()
     values = result.split(",")
     if len(values) < 2:
-        raise ValueError(f"Unexpected number of values returned: {len(values)}")
+        raise ValueError(f"Unexpected response: {result!r}")
+    if len(values) >= 3 and int(float(values[2])) != 0:
+        # nonzero status = overload / not ready; the Cp and D fields are garbage ***
+        raise ValueError(f"Measurement status {values[2]} (overload / not ready)")
     capacitance_fF = float(values[0]) * 1e15  # Convert capacitance to femtofarads
     dissipation_factor = float(values[1])  # Dissipation factor (D)
     return capacitance_fF, dissipation_factor  # Return C and D values
+
+# --- acquisition timing ---
+SETTLE_S = 0.8            # after a frequency change, before the first read ***
+SAMPLE_BUDGET_S = 0.7     # max time collecting readings at one frequency; adjustable ***
 
 # Stats for X Samples (Mean, STD. Dev)
 def sample_stats(lcr, freq_hz, num_samples=3, delay=0.05):
     '''Increase sample size and change to median from mean to reduce outlier influence if needed'''
     lcr_settings(lcr, freq_hz)
-    time.sleep(0.8)
-    deadline = time.monotonic() + 0.7        # after the settle, not before; adjustable
+    time.sleep(SETTLE_S)
+    deadline = time.monotonic() + SAMPLE_BUDGET_S   # after the settle, not before ***
     cp_readings, d_readings = [], []
-    sample_size = 0 # test value for sample number debugging
+    last_error = None
+    attempts = 0
     while len(cp_readings) < num_samples and time.monotonic() < deadline:
+        if attempts:
+            time.sleep(delay)   # between attempts only, never after the final reading ***
+        attempts += 1
         try:
             cp, d = read_lcr_data(lcr)
             cp_readings.append(cp)
             d_readings.append(d)
-            sample_size += 1
-        except Exception:
-            pass
-        time.sleep(delay) # adjust later
-    if not cp_readings or not d_readings:
+        except Exception as e:
+            last_error = e      # surfaced below instead of vanishing ***
+    if not cp_readings:
+        print(f" ⚠️  No valid readings at {freq_hz/1000:.1f} kHz "
+              f"({attempts} attempts): {last_error!r}")
         return None, None, None, None, 0
+    if last_error is not None:
+        print(f" ⚠️  {attempts - len(cp_readings)} failed read(s) at "
+              f"{freq_hz/1000:.1f} kHz, last: {last_error!r}")
     avg_cp1 = st.mean(cp_readings)
     avg_d1 = st.mean(d_readings)
     stdev_cp1 = st.stdev(cp_readings) if len(cp_readings) > 1 else 0.0
     stdev_d1 = st.stdev(d_readings) if len(d_readings) > 1 else 0.0
-    return avg_cp1, avg_d1, stdev_cp1, stdev_d1, sample_size
+    return avg_cp1, avg_d1, stdev_cp1, stdev_d1, len(cp_readings)
 
 # Drift and its Slope Calculations
 def drift_slope(points):  # generic: works for Cp or D
@@ -89,6 +106,10 @@ def total_drift(points):  # slope x span = total movement across the run
     if len(points) < 2:
         return 0.0
     return drift_slope(points) * (points[-1][0] - points[0][0])
+
+# Dashboard cell formatter: tolerates the None that drift/slope return for a single sweep
+def fmt_cell(value, spec, width):
+    return format(value, spec) if value is not None else f"{'n/a':>{width}}"
 
 # Overall Stats (Mean, STD. Dev, Drift, Range)
 def write_overall_stats(results, sweep_frequencies, csv_name): # results = list of dicts, each dict contains freq: (avg_cp, avg_d, stdev_cp, stdev_d, sample_size)
@@ -116,10 +137,11 @@ def write_overall_stats(results, sweep_frequencies, csv_name): # results = list 
             "stdev_d": st.stdev(d_values) if len(d_values) > 1 else (0.0 if d_values else None),
             "range_cp_fF": max(cp_values) - min(cp_values) if cp_values else None,
             "range_d": max(d_values) - min(d_values) if d_values else None,
-            "drift_cp_fF": total_drift(cp_points) if cp_values else None,           
-            "slope_cp_fF_drift": drift_slope(cp_points) if cp_values else None, 
-            "drift_d": total_drift(d_points) if d_values else None,                 
-            "slope_d_drift": drift_slope(d_points) if d_values else None,        
+            # drift needs >= 2 sweeps to mean anything; 1 sweep is "unknown", not "zero" ***
+            "drift_cp_fF": total_drift(cp_points) if len(cp_points) > 1 else None,
+            "slope_cp_fF_drift": drift_slope(cp_points) if len(cp_points) > 1 else None,
+            "drift_d": total_drift(d_points) if len(d_points) > 1 else None,
+            "slope_d_drift": drift_slope(d_points) if len(d_points) > 1 else None,
             "n_sweeps": len(cp_values)
         }
 
@@ -178,8 +200,8 @@ def write_overall_stats(results, sweep_frequencies, csv_name): # results = list 
         if s["mean_cp_fF"] is not None:
             print(
                 f"{f_label:>10} | {s['mean_cp_fF']:12.2f} | {s['stdev_cp_fF']:11.2f} | "
-                f"{s['range_cp_fF']:11.2f} | {s['drift_cp_fF']:+12.2f} | "
-                f"{s['slope_cp_fF_drift']:+12.3f} | {s['n_sweeps']:>6}"
+                f"{s['range_cp_fF']:11.2f} | {fmt_cell(s['drift_cp_fF'], '+12.2f', 12)} | "
+                f"{fmt_cell(s['slope_cp_fF_drift'], '+12.3f', 12)} | {s['n_sweeps']:>6}"
             )
         else:
             print(f"{f_label:>10} | {ERR} | {s['n_sweeps']:>6}")
@@ -195,8 +217,8 @@ def write_overall_stats(results, sweep_frequencies, csv_name): # results = list 
         if s["mean_d"] is not None:
             print(
                 f"{f_label:>10} | {s['mean_d']:12.6f} | {s['stdev_d']:11.2e} | "
-                f"{s['range_d']:11.2e} | {s['drift_d']:+12.2e} | "
-                f"{s['slope_d_drift']:+12.2e} | {s['n_sweeps']:>6}"
+                f"{s['range_d']:11.2e} | {fmt_cell(s['drift_d'], '+12.2e', 12)} | "
+                f"{fmt_cell(s['slope_d_drift'], '+12.2e', 12)} | {s['n_sweeps']:>6}"
             )
         else:
             print(f"{f_label:>10} | {ERR} | {s['n_sweeps']:>6}")
@@ -209,7 +231,10 @@ def write_overall_stats(results, sweep_frequencies, csv_name): # results = list 
 
 # Main
 def main():
-    lcr = None;
+    
+
+    lcr = None
+    overall_csv_name = None
     times, results = [], []
     sweep_frequencies = [10000, 25000, 50000, 100000, 200000, 300000] # Dictionary
     run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -235,7 +260,7 @@ def main():
         print(f"\nSweep CSV log generated successfully: {sweep_csv_name}")
 
         LOG_INTERVAL_S = 10.0
-        TOTAL_DURATION_S = 60.0 * 5.0 # 5 minutes, 300 seconds; adjustable
+        TOTAL_DURATION_S = 60.0 * 10.0 # 5 minutes, 300 seconds; adjustable
         t0 = time.monotonic()
         next_sweep_deadline = t0
         row_count = 0
@@ -261,9 +286,6 @@ def main():
                 for freq in sweep_frequencies:
                     avg_cp, avg_d, stdev_cp, stdev_d, sample_size = sample_stats(lcr, freq_hz=freq, num_samples=3)
                     per_sweep_results[freq] = (avg_cp, avg_d, stdev_cp, stdev_d, sample_size)
-
-                cp_5k, d_5k, stdev_cp_5k, stdev_d_5k, sample_size_5k = per_sweep_results.get(10000, (None, None, None, None, 0))  # Note: tracking 10kHz slope as new low base
-                cp_300k, d_300k, stdev_cp_300k, stdev_d_300k, sample_size_300k = per_sweep_results.get(300000, (None, None, None, None, 0))
 
                 # --- UPDATE GRAPHIC DASHBOARD MONITOR --- (for debugging)
                 W = 64
@@ -299,7 +321,7 @@ def main():
                 next_sweep_deadline += LOG_INTERVAL_S
                 sleep_time = next_sweep_deadline - time.monotonic()
                 interval_overrun_s = max(0.0, -sleep_time) # when sleep_time < 0, we have an overrun
-                sweep_duration_s = time.monotonic() - sweep_start
+                sweep_duration_s = time.monotonic() - sweep_start  # acquisition + dashboard; excludes the CSV write below
 
                 # --- LOG OVERHEAD TIMING CORRECTOR AND REST OF row_data---
                 row_data.extend([round(sweep_duration_s, 3),
@@ -309,7 +331,7 @@ def main():
 
                 # --- BACK TO TIMING CORRECTOR ---
                 if sleep_time < 0:
-                    print("⚠️ Warning: LCR sweep time exceeded 10 seconds.")
+                    print(f"⚠️ Warning: LCR sweep time exceeded {LOG_INTERVAL_S:.0f} seconds.")
                     next_sweep_deadline = time.monotonic()
                 else:
                     time.sleep(sleep_time)
@@ -326,6 +348,20 @@ def main():
                 print(" 🔒 Keysight Precision LCR session safely closed.")
             except Exception as e:
                 print(f" ⚠️ Error during LCR teardown: {e}")
-        if times:  # plot
-            write_overall_stats(results, sweep_frequencies, overall_csv_name)  # overall avg/stdev -> summary CSV
-            # plot_results(times, results, sweep_frequencies)  # plot
+        if times and overall_csv_name:  # plot
+            try:
+                write_overall_stats(results, sweep_frequencies, overall_csv_name)  # overall avg/stdev -> summary CSV
+                # plot_results(times, results, sweep_frequencies)  # plot
+            except Exception as e:
+                # a failure here must not replace whatever exception ended the run ***
+                print(f" ⚠️ Error writing overall stats: {e!r}")
+
+if __name__ == "__main__":
+    main()
+
+Share with Slack
+Send to Outlook
+Send with Gmail
+Launch Zoom Meeting
+
+
