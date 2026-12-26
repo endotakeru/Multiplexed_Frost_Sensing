@@ -1,0 +1,3 @@
+2 Sensors In Place
+Sensor 2 (Channel 2) connected to MUX
+Sensor 1 (COM) Open

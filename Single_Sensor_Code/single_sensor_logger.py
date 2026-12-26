@@ -8,6 +8,16 @@ import comtypes.gen.VisaComLib as VisaComLib
 # import matplotlib.pyplot as plt
 import statistics as st
 
+# Windows falls back to the cp1252 codec whenever output is redirected to a file
+# or piped, and the status emojis below then raise UnicodeEncodeError. Four of
+# those prints are inside the teardown, so the crash would skip closing the LCR
+# session and writing the whole-run summary. Force UTF-8 instead. ***
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # Connect LCR
 def connect_lcr():
     rm = cc.CreateObject("VISA.GlobalRM", interface=VisaComLib.IResourceManager)
@@ -358,10 +368,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-Share with Slack
-Send to Outlook
-Send with Gmail
-Launch Zoom Meeting
-
-

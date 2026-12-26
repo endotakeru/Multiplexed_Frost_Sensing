@@ -1,0 +1,2 @@
+2 Sensors In Place
+Sensor 1 (Channel 1) and Sensor 2 (Channel 2) connected to MUX
